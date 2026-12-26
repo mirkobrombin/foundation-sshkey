@@ -1,0 +1,146 @@
+package sshkey
+
+import octets
+import pubkey
+import std.text
+import vec
+
+// Lists the names of the signatures that a key can make, the best one first.
+// Those of RSA are never the old ones with SHA-1.
+fn Algorithms(key pubkey.PublicKey) vec.Vec<String> {
+    var out = vec.New<String>()
+    if key.Kind == .RSA {
+        out.Push("rsa-sha2-512")
+        out.Push("rsa-sha2-256")
+        return out
+    }
+    match NameOf(key) {
+        Ok(name): out.Push($name)
+        Err(reason): {}
+    }
+    out
+}
+
+fn schemeOf(kind pubkey.Kind, name String) Option<pubkey.Scheme> {
+    if kind == .RSA {
+        if name == "rsa-sha2-512" return .Some(.RSA512)
+        if name == "rsa-sha2-256" return .Some(.RSA256)
+        return .None
+    }
+    if kind == .Ed25519 {
+        if name == "ssh-ed25519" return .Some(.EdDSA)
+        return .None
+    }
+    const curve = curveOf(name) else {
+        return .None
+    }
+    if curve != kind return .None
+    match curve {
+        P256: .Some(.ECDSA256)
+        P384: .Some(.ECDSA384)
+        P521: .Some(.ECDSA512)
+        _: .None
+    }
+}
+
+// Signs data and returns the signature in the form in which SSH sends it. The
+// name is one of `Algorithms`.
+fn Sign(
+    key pubkey.PrivateKey,
+    name String,
+    data octets.Octets
+) Result<octets.Octets, Error> {
+    const scheme = schemeOf(key.Kind(), name) else {
+        return .Err(.Unknown(name = text.Copy(name)))
+    }
+    const made = key.Sign(scheme, data) else reason {
+        return .Err(.Damaged(reason = reason))
+    }
+    var out = NewWriter()
+    out.Text(name)
+    if key.Kind() == .RSA || key.Kind() == .Ed25519 {
+        out.Bytes(made)
+        return .Ok(out.Data.Copy())
+    }
+    const fixed = pubkey.ToFixed(key.Kind(), made) else {
+        return .Err(damaged())
+    }
+    const half = fixed.Len() / 2
+    var pair = NewWriter()
+    pair.Integer(fixed.Part(0, half))
+    pair.Integer(fixed.Part(half, fixed.Len()))
+    out.Bytes(pair.Data)
+    .Ok(out.Data.Copy())
+}
+
+// Checks a signature in the form in which SSH sends it.
+fn Verify(
+    key pubkey.PublicKey,
+    data octets.Octets,
+    signature octets.Octets
+) bool {
+    var from = NewReader(signature.Copy())
+    const name = from.Text() else {
+        return false
+    }
+    const value = from.Bytes() else {
+        return false
+    }
+    if from.Left() > 0 return false
+    const scheme = schemeOf(key.Kind, name) else {
+        return false
+    }
+    if key.Kind == .RSA {
+        return key.Verify(scheme, data, filled(value, rsaSize(key)))
+    }
+    if key.Kind == .Ed25519 return key.Verify(scheme, data, value)
+    const made = pairOf(key.Kind, $value) else {
+        return false
+    }
+    key.Verify(scheme, data, made)
+}
+
+fn rsaSize(key pubkey.PublicKey) usize {
+    const numbers = key.Numbers() else {
+        return 0
+    }
+    trimmed(numbers.Modulus).Len()
+}
+
+// Puts zeros in front of a number until it has a size. Some programs leave
+// them away.
+fn filled(value octets.Octets, size usize) octets.Octets {
+    if value.Len() >= size return value.Copy()
+    var out = octets.New()
+    out.Resize(size - value.Len(), 0)
+    out.Add(value)
+    out
+}
+
+fn pairOf(
+    kind pubkey.Kind,
+    $value octets.Octets
+) Option<octets.Octets> {
+    var from = NewReader($value)
+    const first = from.Integer() else {
+        return .None
+    }
+    const second = from.Integer() else {
+        return .None
+    }
+    const size = curveSize(kind)
+    if from.Left() > 0 || first.Len() > size || second.Len() > size {
+        return .None
+    }
+    var fixed = filled(first, size)
+    fixed.Add(filled(second, size))
+    pubkey.FromFixed(kind, fixed)
+}
+
+fn curveSize(kind pubkey.Kind) usize {
+    match kind {
+        P384: 48
+        P521: 66
+        _: 32
+    }
+}

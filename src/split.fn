@@ -1,0 +1,102 @@
+package sshkey
+
+import octets
+
+// Takes a line apart at its spaces.
+struct splitter {
+    data octets.Octets
+    at usize
+
+    fn isBlank(self) bool {
+        if self.at >= self.data.Len() return false
+        const code = self.data.At(self.at)
+        code == 32 || code == 9 || code == 13
+    }
+
+    fn skip(&self) void {
+        while self.isBlank() {
+            self.at += 1
+        }
+    }
+
+    // Returns the next word. Spaces between quotes belong to it.
+    fn next(&self) String {
+        self.skip()
+        const start = self.at
+        var isQuoted = false
+        while self.at < self.data.Len() {
+            if self.isBlank() && !isQuoted {
+                break
+            }
+            const code = self.data.At(self.at)
+            // A quote after a backslash does not end anything.
+            if code == 92 && isQuoted {
+                self.at += 1
+            }
+            if code == 34 {
+                isQuoted = !isQuoted
+            }
+            self.at += 1
+        }
+        if self.at > self.data.Len() {
+            self.at = self.data.Len()
+        }
+        textOf(self.data.Part(start, self.at))
+    }
+
+    // Returns all that is left, without spaces around it.
+    fn rest(&self) String {
+        self.skip()
+        const start = self.at
+        self.at = self.data.Len()
+        while self.at > start && self.data.At(self.at - 1) <= 32 {
+            self.at -= 1
+        }
+        const out = textOf(self.data.Part(start, self.at))
+        self.at = self.data.Len()
+        out
+    }
+}
+
+fn split(line String) splitter {
+    splitter { data = octets.FromText(line) at = 0 }
+}
+
+fn textOf(data octets.Octets) String {
+    const found = data.Text() else {
+        return ""
+    }
+    found
+}
+
+// Goes over the lines of a file, without empty ones and remarks.
+struct liner {
+    data octets.Octets
+    at usize
+
+    fn next(&self) Option<String> {
+        while self.at < self.data.Len() {
+            const start = self.at
+            var end = self.data.Len()
+            match self.data.Find(10, start) {
+                Some(found): {
+                    end = found
+                }
+                None: {}
+            }
+            self.at = end + 1
+            var words = splitter { data = self.data.Part(start, end) at = 0 }
+            const line = words.rest()
+            if line != "" && !isRemark(line) return .Some(line)
+        }
+        .None
+    }
+}
+
+fn isRemark(line String) bool {
+    octets.FromText(line).At(0) == 35
+}
+
+fn linesOf(source String) liner {
+    liner { data = octets.FromText(source) at = 0 }
+}

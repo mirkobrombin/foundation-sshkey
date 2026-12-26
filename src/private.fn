@@ -1,0 +1,355 @@
+package sshkey
+
+import asn1
+import bigint
+import crypto
+import octets
+import pem
+import pubkey
+import std.concurrent
+import std.text
+
+// A private key with the words that its file has for it.
+@concurrent.Transferable()
+struct Private {
+    // Holds the key.
+    Key pubkey.PrivateKey
+    // Holds the words, or nothing.
+    Comment String
+}
+
+// Reads a private key in the format of OpenSSH, or in one of those of OpenSSL
+// that `pubkey` knows. The password may be empty when the key has none.
+fn ParsePrivate(
+    source String,
+    password String
+) Result<Private, Error> {
+    if !text.Contains(source, "-----BEGIN OPENSSH PRIVATE KEY-----") {
+        return parseOther(source, password)
+    }
+    const data = pem.Find(source, "OPENSSH PRIVATE KEY") else reason {
+        return .Err(.Damaged(reason = reason))
+    }
+    const mark = octets.FromText("openssh-key-v1")
+    if data.Len() < 15 || !data.Holds(mark, 0) || data.At(14) != 0 {
+        return .Err(damaged())
+    }
+    var from = NewReader(data.Part(15, data.Len()))
+    const blob = readLocked(&from) else {
+        return .Err(damaged())
+    }
+    const file { public locked } = blob
+    const inner = unlock(locked, password) else reason {
+        return .Err(reason)
+    }
+    const read = readInner($inner) else reason {
+        // Only a password that is right gives twice the same number.
+        if locked.name != "none" return .Err(.Password)
+        return .Err(reason)
+    }
+    const found = Blob(read.Key.Public()) else reason {
+        return .Err(reason)
+    }
+    if !found.Equal(public) return .Err(damaged())
+    .Ok(read)
+}
+
+fn parseOther(
+    source String,
+    password String
+) Result<Private, Error> {
+    if text.Contains(source, "Proc-Type: 4,ENCRYPTED") {
+        return .Err(.Unknown(name = "the old lock of OpenSSL"))
+    }
+    if text.Contains(source, "-----BEGIN ENCRYPTED PRIVATE KEY-----") {
+        if password == "" return .Err(.Locked)
+        const key = pubkey.ParseLocked(source, password) else {
+            return .Err(.Password)
+        }
+        return .Ok(Private { Key = key Comment = "" })
+    }
+    match pubkey.ParsePrivate(source) {
+        Ok(key): .Ok(Private { Key = key Comment = "" })
+        Err(reason): .Err(.Damaged(reason = reason))
+    }
+}
+
+struct file {
+    public octets.Octets
+    locked locked
+}
+
+fn readLocked(&from Reader) Option<file> {
+    const name = from.Text() else {
+        return .None
+    }
+    const method = from.Text() else {
+        return .None
+    }
+    const options = from.Bytes() else {
+        return .None
+    }
+    const count = from.Number() else {
+        return .None
+    }
+    if count != 1 return .None
+    const public = from.Bytes() else {
+        return .None
+    }
+    const data = from.Bytes() else {
+        return .None
+    }
+    .Some(file {
+        public = public
+        locked = locked {
+            name = name
+            method = method
+            options = options
+            data = data
+            mark = from.Rest()
+        }
+    })
+}
+
+fn readInner($data octets.Octets) Result<Private, Error> {
+    var from = NewReader($data)
+    const first = from.Number() else {
+        return .Err(damaged())
+    }
+    const second = from.Number() else {
+        return .Err(damaged())
+    }
+    if first != second return .Err(damaged())
+    const name = from.Text() else {
+        return .Err(damaged())
+    }
+    const key = readSecret(&from, name) else reason {
+        return .Err(reason)
+    }
+    const comment = from.Bytes() else {
+        return .Err(damaged())
+    }
+    const filling = from.Rest()
+    var at usize = 0
+    while at < filling.Len() {
+        if filling.At(at) != u64.From(at + 1) % 256 return .Err(damaged())
+        at += 1
+    }
+    .Ok(Private { Key = key Comment = textOf(comment) })
+}
+
+fn readSecret(
+    &from Reader,
+    name String
+) Result<pubkey.PrivateKey, Error> {
+    if name == "ssh-rsa" {
+        const der = readRSA(&from) else {
+            return .Err(damaged())
+        }
+        return checked(pubkey.ReadPrivate(der))
+    }
+    const public = readPublic(&from, name) else reason {
+        return .Err(reason)
+    }
+    const kind = public.Kind
+    var secret = octets.New()
+    if kind == .Ed25519 {
+        // The public half stands behind the secret once more.
+        const both = from.Bytes() else {
+            return .Err(damaged())
+        }
+        if both.Len() != 64 return .Err(damaged())
+        secret = both.Part(0, 32)
+    } else {
+        const number = from.Integer() else {
+            return .Err(damaged())
+        }
+        secret = filled(number, curveSize(kind))
+    }
+    checked(pubkey.FromSecret(kind, secret))
+}
+
+fn checked(
+    $made Result<pubkey.PrivateKey, String>
+) Result<pubkey.PrivateKey, Error> {
+    match made {
+        Ok(key): .Ok(key)
+        Err(reason): .Err(.Damaged(reason = reason))
+    }
+}
+
+// Reads the numbers of RSA into the older form of OpenSSL, which has two more.
+fn readRSA(&from Reader) Option<octets.Octets> {
+    const modulus = from.Integer() else {
+        return .None
+    }
+    const exponent = from.Integer() else {
+        return .None
+    }
+    const secret = from.Integer() else {
+        return .None
+    }
+    const inverse = from.Integer() else {
+        return .None
+    }
+    const first = from.Integer() else {
+        return .None
+    }
+    const second = from.Integer() else {
+        return .None
+    }
+    if first.IsEmpty() || second.IsEmpty() return .None
+    var out = asn1.NewWriter()
+    out.StartSequence()
+    out.Integer(0)
+    out.Unsigned(modulus)
+    out.Unsigned(exponent)
+    out.Unsigned(secret)
+    out.Unsigned(first)
+    out.Unsigned(second)
+    out.Unsigned(remainder(secret, first))
+    out.Unsigned(remainder(secret, second))
+    out.Unsigned(inverse)
+    out.End()
+    match out.Finish() {
+        Ok(der): .Some(der)
+        Err(reason): .None
+    }
+}
+
+// Returns the secret number for one prime.
+fn remainder(secret octets.Octets, prime octets.Octets) octets.Octets {
+    const less = bigint.FromBytes(prime).Sub(bigint.FromU64(1))
+    if less.IsZero() return octets.New()
+    bigint.FromBytes(secret).Mod(less).Bytes()
+}
+
+// Writes a private key in the format of OpenSSH. With a password that is not
+// empty it is locked, which takes a moment on purpose.
+fn WritePrivate(
+    key pubkey.PrivateKey,
+    comment String,
+    password String
+) Result<String, Error> {
+    const public = Blob(key.Public()) else reason {
+        return .Err(reason)
+    }
+    const isLocked = password != ""
+    const inner = writeInner(key, comment, 16 if isLocked else 8) else reason {
+        return .Err(reason)
+    }
+    var out = NewWriter()
+    out.Data.AddText("openssh-key-v1")
+    out.Byte(0)
+    var data = inner
+    if isLocked {
+        const salt = random(16)
+        // This is what ssh-keygen takes.
+        const rounds u64 = 24
+        const secret = octets.FromText(password)
+        const both = stretched(secret, salt, rounds, 48)
+        const made = crypto.CryptCTR(
+            both.Part(0, 32).Bytes(),
+            both.Part(32, 48).Bytes(),
+            data.Bytes()
+        ) else {
+            return .Err(damaged())
+        }
+        data = octets.FromBytes(made)
+        var options = NewWriter()
+        options.Bytes(salt)
+        options.Number(rounds)
+        out.Text("aes256-ctr")
+        out.Text("bcrypt")
+        out.Bytes(options.Data)
+    } else {
+        out.Text("none")
+        out.Text("none")
+        out.Text("")
+    }
+    out.Number(1)
+    out.Bytes(public)
+    out.Bytes(data)
+    .Ok(pem.Encode("OPENSSH PRIVATE KEY", out.Data))
+}
+
+fn random(count u64) octets.Octets {
+    const made = crypto.Random(count) else {
+        panic("the system gives no random numbers")
+    }
+    octets.FromBytes(made)
+}
+
+fn writeInner(
+    key pubkey.PrivateKey,
+    comment String,
+    size usize
+) Result<octets.Octets, Error> {
+    const name = NameOf(key.Public()) else reason {
+        return .Err(reason)
+    }
+    var out = NewWriter()
+    const check = random(4)
+    out.Data.Add(check)
+    out.Data.Add(check)
+    out.Text(name)
+    const isFine = writeSecret(&out, key)
+    if !isFine return .Err(damaged())
+    out.Text(comment)
+    var filling u64 = 1
+    while out.Data.Len() % size != 0 {
+        out.Byte(filling)
+        filling += 1
+    }
+    .Ok(out.Data.Copy())
+}
+
+fn writeSecret(&out Writer, key pubkey.PrivateKey) bool {
+    if key.Kind() == .RSA return writeRSA(&out, key.DER())
+    const secret = key.Secret() else {
+        return false
+    }
+    const point = key.Public().Point() else {
+        return false
+    }
+    if key.Kind() == .Ed25519 {
+        out.Bytes(point.X)
+        var both = secret.Copy()
+        both.Add(point.X)
+        out.Bytes(both)
+        return true
+    }
+    const name = NameOf(key.Public()) else {
+        return false
+    }
+    out.Text(lastPart(name))
+    out.Bytes(wholePoint(point))
+    out.Integer(secret)
+    true
+}
+
+fn writeRSA(&out Writer, der octets.Octets) bool {
+    const tree = asn1.Parse(der) else {
+        return false
+    }
+    const node = tree.Item(tree.Root(), 2) else {
+        return false
+    }
+    const inner = asn1.Parse(tree.Content(node)) else {
+        return false
+    }
+    // The modulus, both exponents, the inverse and the primes have these
+    // places there.
+    const first usize = 1
+    const places = [first, 2, 3, 8, 4, 5]
+    for place in places {
+        const item = inner.Item(inner.Root(), place) else {
+            return false
+        }
+        const number = inner.AsNumber(item) else {
+            return false
+        }
+        out.Integer(number)
+    }
+    true
+}

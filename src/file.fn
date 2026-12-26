@@ -1,0 +1,140 @@
+package sshkey
+
+import kdf
+import octets
+import pem
+import pubkey
+import std.text
+
+// Signs a file or a message as `ssh-keygen -Y sign` does. The purpose, such as
+// `git` or `file`, keeps a signature from being used for something else.
+fn SignFile(
+    key pubkey.PrivateKey,
+    purpose String,
+    data octets.Octets
+) Result<String, Error> {
+    if purpose == "" return .Err(.Damaged(reason = "there is no purpose"))
+    const blob = Blob(key.Public()) else reason {
+        return .Err(reason)
+    }
+    const names = Algorithms(key.Public())
+    var name = ""
+    names.Each(fn(at usize, one String) void capture(&name) {
+        if name == "" {
+            name = text.Copy(one)
+        }
+    })
+    const digest = kdf.Sum(.SHA512, data)
+    const signature = Sign(
+        key,
+        name,
+        sealed(purpose, "sha512", digest)
+    ) else reason {
+        return .Err(reason)
+    }
+    var out = NewWriter()
+    out.Data.AddText("SSHSIG")
+    out.Number(1)
+    out.Bytes(blob)
+    out.Text(purpose)
+    out.Text("")
+    out.Text("sha512")
+    out.Bytes(signature)
+    .Ok(pem.Encode("SSH SIGNATURE", out.Data))
+}
+
+// Returns what is really signed.
+fn sealed(
+    purpose String,
+    method String,
+    digest octets.Octets
+) octets.Octets {
+    var out = NewWriter()
+    out.Data.AddText("SSHSIG")
+    out.Text(purpose)
+    out.Text("")
+    out.Text(method)
+    out.Bytes(digest)
+    out.Data.Copy()
+}
+
+// Checks a signature that `SignFile` or `ssh-keygen -Y sign` made, and returns
+// the key that made it. Whether to trust that key is for the caller to decide.
+fn VerifyFile(
+    signature String,
+    purpose String,
+    data octets.Octets
+) Result<pubkey.PublicKey, Error> {
+    const wrong = Error.Damaged(reason = "this is no signature")
+    const whole = pem.Find(signature, "SSH SIGNATURE") else {
+        return .Err(wrong)
+    }
+    if whole.Len() < 6 || !whole.Holds(octets.FromText("SSHSIG"), 0) {
+        return .Err(wrong)
+    }
+    var from = NewReader(whole.Part(6, whole.Len()))
+    const parts = readParts(&from) else {
+        return .Err(wrong)
+    }
+    if parts.purpose != purpose {
+        const words = "the signature is for " + parts.purpose
+        return .Err(.Damaged(reason = words))
+    }
+    const key = FromBlob(parts.blob) else reason {
+        return .Err(reason)
+    }
+    const digest = digestOf(parts.method, data) else {
+        return .Err(.Unknown(name = text.Copy(parts.method)))
+    }
+    const signed = sealed(purpose, parts.method, digest)
+    if !Verify(key, signed, parts.value) {
+        const words = "the signature does not fit the data"
+        return .Err(.Damaged(reason = words))
+    }
+    .Ok(key)
+}
+
+fn digestOf(
+    method String,
+    data octets.Octets
+) Option<octets.Octets> {
+    if method == "sha512" return .Some(kdf.Sum(.SHA512, data))
+    if method == "sha256" return .Some(kdf.Sum(.SHA256, data))
+    .None
+}
+
+struct parts {
+    blob octets.Octets
+    purpose String
+    method String
+    value octets.Octets
+}
+
+fn readParts(&from Reader) Option<parts> {
+    const version = from.Number() else {
+        return .None
+    }
+    if version != 1 return .None
+    const blob = from.Bytes() else {
+        return .None
+    }
+    const purpose = from.Text() else {
+        return .None
+    }
+    const reserved = from.Bytes() else {
+        return .None
+    }
+    const method = from.Text() else {
+        return .None
+    }
+    const value = from.Bytes() else {
+        return .None
+    }
+    if from.Left() > 0 || !reserved.IsEmpty() return .None
+    .Some(parts {
+        blob = blob
+        purpose = purpose
+        method = method
+        value = value
+    })
+}

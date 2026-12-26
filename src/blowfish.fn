@@ -1,0 +1,163 @@
+package sshkey
+
+import kdf
+import octets
+import vec
+
+// Blowfish with the costly start of bcrypt, as `bcrypt_pbkdf` of OpenBSD has
+// it. The first 18 words are the subkeys, and four boxes of 256 follow.
+struct blowfish {
+    words vec.Words
+}
+
+struct halves {
+    left u64
+    right u64
+}
+
+methods blowfish {
+    fn mixed(self, value u64) u64 {
+        const first = self.words.At(18 + usize.From(value >> 24))
+        const second = self.words.At(274 + usize.From((value >> 16) & 255))
+        const third = self.words.At(530 + usize.From((value >> 8) & 255))
+        const fourth = self.words.At(786 + usize.From(value & 255))
+        ((((first + second) & 4294967295) ^ third) + fourth) & 4294967295
+    }
+
+    fn encrypt(self, value halves) halves {
+        var left = value.left
+        var right = value.right
+        var at usize = 0
+        while at < 16 {
+            left = left ^ self.words.At(at)
+            right = right ^ self.mixed(left) ^ self.words.At(at + 1)
+            left = left ^ self.mixed(right)
+            at += 2
+        }
+        halves {
+            left = right ^ self.words.At(17)
+            right = left ^ self.words.At(16)
+        }
+    }
+
+    // Mixes a key in, and data while the words are made anew. Both have 16
+    // words, or the data has none.
+    fn expand(&self, key vec.Words, data vec.Words) void {
+        var at usize = 0
+        while at < 18 {
+            self.words.Set(at, self.words.At(at) ^ key.At(at % 16))
+            at += 1
+        }
+        var pair = halves { left = 0 right = 0 }
+        var from usize = 0
+        at = 0
+        while at < 1042 {
+            if !data.IsEmpty() {
+                pair.left = pair.left ^ data.At(from)
+                pair.right = pair.right ^ data.At(from + 1)
+                from = (from + 2) % 16
+            }
+            pair = self.encrypt(pair)
+            self.words.Set(at, pair.left)
+            self.words.Set(at + 1, pair.right)
+            at += 2
+        }
+    }
+}
+
+fn wordsOf(data octets.Octets) vec.Words {
+    var out = vec.NewWords()
+    var at usize = 0
+    while at < data.Len() {
+        out.Push(data.Big(at, 4))
+        at += 4
+    }
+    out
+}
+
+// Encrypts a fixed text with a state that both digests of 64 bytes have made.
+fn costlyDigest(
+    start vec.Words,
+    password octets.Octets,
+    salt octets.Octets
+) octets.Octets {
+    var state = blowfish { words = start.Copy() }
+    const key = wordsOf(password)
+    const grain = wordsOf(salt)
+    const nothing = vec.NewWords()
+    state.expand(key, grain)
+    var round = 0
+    while round < 64 {
+        state.expand(grain, nothing)
+        state.expand(key, nothing)
+        round += 1
+    }
+    const words = octets.FromText("OxychromaticBlowfishSwatDynamite")
+    var out = octets.New()
+    var at usize = 0
+    while at < 32 {
+        var pair = halves {
+            left = words.Big(at, 4)
+            right = words.Big(at + 4, 4)
+        }
+        round = 0
+        while round < 64 {
+            pair = state.encrypt(pair)
+            round += 1
+        }
+        out.PushLittle(pair.left, 4)
+        out.PushLittle(pair.right, 4)
+        at += 8
+    }
+    out
+}
+
+fn costlyBlock(
+    start vec.Words,
+    password octets.Octets,
+    salt octets.Octets,
+    rounds u64
+) octets.Octets {
+    var step = costlyDigest(start, password, kdf.Sum(.SHA512, salt))
+    var out = step.Copy()
+    var round u64 = 1
+    while round < rounds {
+        step = costlyDigest(start, password, kdf.Sum(.SHA512, step))
+        var at usize = 0
+        while at < 32 {
+            out.Set(at, out.At(at) ^ step.At(at))
+            at += 1
+        }
+        round += 1
+    }
+    out
+}
+
+// Makes a key from a password, as OpenSSH does for its private keys. Each
+// round takes some milliseconds.
+fn stretched(
+    password octets.Octets,
+    salt octets.Octets,
+    rounds u64,
+    size usize
+) octets.Octets {
+    const secret = kdf.Sum(.SHA512, password)
+    const start = piWords()
+    // The bytes of the blocks take turns in the key.
+    const stride = (size + 31) / 32
+    var out = octets.New()
+    out.Resize(size, 0)
+    var block usize = 0
+    while block < stride {
+        var grain = salt.Copy()
+        grain.PushBig(u64.From(block + 1), 4)
+        const made = costlyBlock(start, secret, grain, rounds)
+        var at usize = 0
+        while at < 32 && at * stride + block < size {
+            out.Set(at * stride + block, made.At(at))
+            at += 1
+        }
+        block += 1
+    }
+    out
+}

@@ -1,0 +1,244 @@
+package sshkey
+
+import basex
+import kdf
+import octets
+import pubkey
+import std.concurrent
+import std.text
+
+// A public key with the words that stand behind it, which mostly tell whose it
+// is.
+@concurrent.Transferable()
+struct Public {
+    // Holds the key.
+    Key pubkey.PublicKey
+    // Holds the words, or nothing.
+    Comment String
+}
+
+// Returns the name that SSH has for the kind of a key, such as `ssh-ed25519`.
+// It has none for the curve secp256k1.
+fn NameOf(key pubkey.PublicKey) Result<String, Error> {
+    match key.Kind {
+        Ed25519: .Ok("ssh-ed25519")
+        RSA: .Ok("ssh-rsa")
+        P256: .Ok("ecdsa-sha2-nistp256")
+        P384: .Ok("ecdsa-sha2-nistp384")
+        P521: .Ok("ecdsa-sha2-nistp521")
+        K256: .Err(.Unknown(name = "secp256k1"))
+    }
+}
+
+// Returns the curve of a name such as `ecdsa-sha2-nistp256`.
+fn curveOf(name String) Option<pubkey.Kind> {
+    if name == "ecdsa-sha2-nistp256" return .Some(.P256)
+    if name == "ecdsa-sha2-nistp384" return .Some(.P384)
+    if name == "ecdsa-sha2-nistp521" return .Some(.P521)
+    .None
+}
+
+// Returns a key in the form in which SSH sends it.
+fn Blob(key pubkey.PublicKey) Result<octets.Octets, Error> {
+    const name = NameOf(key) else reason {
+        return .Err(reason)
+    }
+    var out = NewWriter()
+    out.Text(name)
+    match key.Numbers() {
+        Some(numbers): {
+            out.Integer(numbers.Exponent)
+            out.Integer(numbers.Modulus)
+            return .Ok(out.Data.Copy())
+        }
+        None: {}
+    }
+    const point = key.Point() else {
+        return .Err(damaged())
+    }
+    if key.Kind == .Ed25519 {
+        out.Bytes(point.X)
+        return .Ok(out.Data.Copy())
+    }
+    // The curve has its name a second time, without what is before it.
+    out.Text(lastPart(name))
+    out.Bytes(wholePoint(point))
+    .Ok(out.Data.Copy())
+}
+
+fn lastPart(name String) String {
+    const part = text.Slice(name, 11, text.ByteLen(name)) else {
+        return ""
+    }
+    part
+}
+
+fn wholePoint(point pubkey.Point) octets.Octets {
+    var out = octets.New()
+    out.Push(4)
+    out.Add(point.X)
+    out.Add(point.Y)
+    out
+}
+
+// Reads a key in the form in which SSH sends it.
+fn FromBlob(blob octets.Octets) Result<pubkey.PublicKey, Error> {
+    var from = NewReader(blob.Copy())
+    const name = from.Text() else {
+        return .Err(damaged())
+    }
+    const key = readPublic(&from, name) else reason {
+        return .Err(reason)
+    }
+    if from.Left() > 0 return .Err(damaged())
+    .Ok(key)
+}
+
+// Reads what comes after the name of a key.
+fn readPublic(
+    &from Reader,
+    name String
+) Result<pubkey.PublicKey, Error> {
+    if name == "ssh-ed25519" {
+        const point = from.Bytes() else {
+            return .Err(damaged())
+        }
+        return keyAt(.Ed25519, pubkey.Point { X = point Y = octets.New() })
+    }
+    if name == "ssh-rsa" {
+        const exponent = from.Integer() else {
+            return .Err(damaged())
+        }
+        const modulus = from.Integer() else {
+            return .Err(damaged())
+        }
+        return ofNumbers($modulus, $exponent)
+    }
+    const kind = curveOf(name) else {
+        return .Err(.Unknown(name = text.Copy(name)))
+    }
+    readCurve(&from, name, kind)
+}
+
+fn ofNumbers(
+    $modulus octets.Octets,
+    $exponent octets.Octets
+) Result<pubkey.PublicKey, Error> {
+    const numbers = pubkey.Numbers { Modulus = modulus Exponent = exponent }
+    match pubkey.FromNumbers(numbers) {
+        Ok(key): .Ok(key)
+        Err(reason): .Err(.Damaged(reason = reason))
+    }
+}
+
+fn keyAt(
+    kind pubkey.Kind,
+    point pubkey.Point
+) Result<pubkey.PublicKey, Error> {
+    match pubkey.FromPoint(kind, point) {
+        Ok(key): .Ok(key)
+        Err(reason): .Err(.Damaged(reason = reason))
+    }
+}
+
+fn readCurve(
+    &from Reader,
+    name String,
+    kind pubkey.Kind
+) Result<pubkey.PublicKey, Error> {
+    const curve = from.Text() else {
+        return .Err(damaged())
+    }
+    const point = from.Bytes() else {
+        return .Err(damaged())
+    }
+    if curve != lastPart(name) || point.Len() < 3 || point.At(0) != 4 {
+        return .Err(damaged())
+    }
+    const half = (point.Len() - 1) / 2
+    keyAt(kind, pubkey.Point {
+        X = point.Part(1, half + 1)
+        Y = point.Part(half + 1, point.Len())
+    })
+}
+
+// Reads a line such as `ssh-ed25519 AAAAC3... ada@example`, as the files that
+// end with `.pub` have it.
+fn ParsePublic(line String) Result<Public, Error> {
+    var words = split(line)
+    const name = words.next()
+    const code = words.next()
+    if text.IsEmpty(code) {
+        return .Err(.Damaged(reason = "this is no public key"))
+    }
+    const key = decoded(name, code) else reason {
+        return .Err(reason)
+    }
+    .Ok(Public { Key = key Comment = words.rest() })
+}
+
+// Reads the two words of a key.
+fn decoded(
+    name String,
+    code String
+) Result<pubkey.PublicKey, Error> {
+    const blob = basex.Decode(code, .Base64) else {
+        return .Err(damaged())
+    }
+    const key = FromBlob(blob) else reason {
+        return .Err(reason)
+    }
+    const found = NameOf(key) else reason {
+        return .Err(reason)
+    }
+    if found != name return .Err(damaged())
+    .Ok(key)
+}
+
+// Writes a key as one line without an end, for a file that ends with `.pub` or
+// for `authorized_keys`.
+fn WritePublic(
+    key pubkey.PublicKey,
+    comment String
+) Result<String, Error> {
+    const name = NameOf(key) else reason {
+        return .Err(reason)
+    }
+    const blob = Blob(key) else reason {
+        return .Err(reason)
+    }
+    const line = name + " " + basex.Encode(blob, .Base64)
+    if text.IsEmpty(comment) return .Ok(line)
+    .Ok(line + " " + oneLine(comment))
+}
+
+fn oneLine(comment String) String {
+    var data = octets.FromText(comment)
+    var at usize = 0
+    while at < data.Len() {
+        if data.At(at) < 32 {
+            data.Set(at, 32)
+        }
+        at += 1
+    }
+    const line = data.Text() else {
+        return ""
+    }
+    line
+}
+
+// Returns the short form of a key that people compare, such as
+// `SHA256:RMdnoEGai17h8x2OqVD9dfPNHiheLLo9F31LfdGmuI0`.
+fn Fingerprint(key pubkey.PublicKey) Result<String, Error> {
+    const blob = Blob(key) else reason {
+        return .Err(reason)
+    }
+    const signs = octets.FromText(
+        basex.Encode(kdf.Sum(.SHA256, blob), .Base64)
+    )
+    // The digest has 32 bytes, so exactly one sign is there to fill up.
+    const bare = signs.Part(0, signs.Len() - 1).Text() else {
+        return .Err(damaged())
+    }
+    .Ok("SHA256:" + bare)
+}

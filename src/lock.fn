@@ -1,0 +1,129 @@
+package sshkey
+
+import crypto
+import octets
+import std.bytes
+import std.text
+
+// The ways in which a private key is locked.
+enum cover {
+    counter
+    chain
+    galois
+}
+
+struct lock {
+    cover cover
+    size usize
+}
+
+fn lockOf(name String) Option<lock> {
+    const names = [
+        "aes256-ctr",
+        "aes192-ctr",
+        "aes128-ctr",
+        "aes256-cbc",
+        "aes192-cbc",
+        "aes128-cbc",
+        "aes256-gcm@openssh.com",
+        "aes128-gcm@openssh.com"
+    ]
+    const largest usize = 32
+    const sizes = [largest, 24, 16, 32, 24, 16, 32, 16]
+    for index, each in names {
+        if each == name {
+            return .Some(lock { cover = coverAt(index) size = sizes[index] })
+        }
+    }
+    .None
+}
+
+fn coverAt(index usize) cover {
+    if index < 3 return .counter
+    if index < 6 return .chain
+    .galois
+}
+
+fn startSize(cover cover) usize {
+    match cover {
+        galois: 12
+        _: 16
+    }
+}
+
+// Holds what a private key says about its lock.
+struct locked {
+    name String
+    method String
+    options octets.Octets
+    data octets.Octets
+    mark octets.Octets
+}
+
+// Opens the inner part of a private key.
+fn unlock(from locked, password String) Result<octets.Octets, Error> {
+    if from.name == "none" return .Ok(from.data.Copy())
+    const lock = lockOf(from.name) else {
+        return .Err(.Unknown(name = text.Copy(from.name)))
+    }
+    if from.method != "bcrypt" {
+        return .Err(.Unknown(name = text.Copy(from.method)))
+    }
+    if password == "" return .Err(.Locked)
+    var options = NewReader(from.options.Copy())
+    const salt = options.Bytes() else {
+        return .Err(damaged())
+    }
+    const rounds = options.Number() else {
+        return .Err(damaged())
+    }
+    // So many take minutes, which nobody asks for in earnest.
+    if rounds < 1 || rounds > 10000 || salt.IsEmpty() {
+        return .Err(damaged())
+    }
+    const start = startSize(lock.cover)
+    const secret = octets.FromText(password)
+    const both = stretched(secret, salt, rounds, lock.size + start)
+    opened(
+        lock.cover,
+        both.Part(0, lock.size),
+        both.Part(lock.size, both.Len()),
+        from
+    )
+}
+
+fn opened(
+    cover cover,
+    key octets.Octets,
+    start octets.Octets,
+    from locked
+) Result<octets.Octets, Error> {
+    const secret = key.Bytes()
+    const first = start.Bytes()
+    match cover {
+        counter: {
+            const data = from.data.Bytes()
+            return plain(crypto.CryptCTR(secret, first, data))
+        }
+        chain: {
+            const data = from.data.Bytes()
+            return plain(crypto.DecryptCBC(secret, first, data))
+        }
+        galois: {
+            var sealed = from.data.Copy()
+            sealed.Add(from.mark)
+            const data = sealed.Bytes()
+            const nothing = octets.New().Bytes()
+            return plain(crypto.OpenGCM(secret, first, data, nothing))
+        }
+    }
+}
+
+fn plain(
+    $made Result<own bytes.Bytes, crypto.Error>
+) Result<octets.Octets, Error> {
+    const data = made else {
+        return .Err(.Password)
+    }
+    .Ok(octets.FromBytes(data))
+}

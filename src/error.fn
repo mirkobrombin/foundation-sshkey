@@ -1,0 +1,29 @@
+package sshkey
+
+import std.text
+
+// Tells why a key cannot be used.
+enum Error {
+    // The key needs a password, and none was given.
+    Locked
+    // The password is wrong.
+    Password
+    // This kind of key or lock is not known here. Its name is given.
+    Unknown(name String)
+    // The data is not what it should be.
+    Damaged(reason String)
+}
+
+// Describes an error in words.
+fn Reason(from Error) String {
+    match from {
+        Locked: "the key needs a password"
+        Password: "the password is wrong"
+        Unknown(name): "nothing is known about " + name
+        Damaged(reason): text.Copy(reason)
+    }
+}
+
+fn damaged() Error {
+    .Damaged(reason = "the key is damaged")
+}

@@ -1,0 +1,254 @@
+package sshkey
+
+import basex
+import kdf
+import octets
+import pubkey
+import std.concurrent
+import std.format
+import std.text
+import vec
+
+// Tells what a file of known hosts says about a server.
+enum Trust {
+    // The server has the key that the file has for it.
+    Known
+    // The file has nothing for this server.
+    Unknown
+    // The file has another key for it. Someone may stand in between.
+    Changed
+    // The file says that nobody shall trust this key any more.
+    Revoked
+}
+
+struct host {
+    // Holds the names, or one hidden name.
+    names String
+    isRevoked bool
+    key pubkey.PublicKey
+}
+
+// The keys of servers, as `~/.ssh/known_hosts` keeps them.
+@concurrent.Transferable()
+struct Hosts {
+    all vec.Vec<host>
+
+    // Returns how many keys there are.
+    fn Len(self) usize {
+        self.all.Len()
+    }
+
+    // Tells whether to trust the key that a server has shown. A server with
+    // keys of other kinds only is `Changed` too, so take care that it shows
+    // one of `Kinds`.
+    fn Check(self, name String, port u64, key pubkey.PublicKey) Trust {
+        const wanted = hostName(name, port)
+        var isRevoked = false
+        var isKnown = false
+        var isThere = false
+        self.all.Each(fn(at usize, one host) void capture(
+                wanted,
+                key,
+                &isRevoked,
+                &isKnown,
+                &isThere
+            ) {
+                if !matches(one.names, wanted) return
+                const isSame = one.key.Equal(key)
+                if one.isRevoked {
+                    isRevoked = isRevoked || isSame
+                    return
+                }
+                isThere = true
+                isKnown = isKnown || isSame
+            })
+        if isRevoked return .Revoked
+        if isKnown return .Known
+        if isThere return .Changed
+        .Unknown
+    }
+
+    // Lists the names of the kinds of keys that are known for a server, such
+    // as `ssh-ed25519`.
+    fn Kinds(self, name String, port u64) vec.Vec<String> {
+        const wanted = hostName(name, port)
+        var out = vec.New<String>()
+        self.all.Each(fn(at usize, one host) void capture(wanted, &out) {
+            if one.isRevoked || !matches(one.names, wanted) return
+            match NameOf(one.key) {
+                Ok(kind): out.Push($kind)
+                Err(reason): {}
+            }
+        })
+        out
+    }
+
+    // Adds the key of a server, but not to the file that it came from.
+    fn Add(&self, name String, port u64, $key pubkey.PublicKey) void {
+        self.all.Push(host {
+            names = hostName(name, port)
+            isRevoked = false
+            key = key
+        })
+    }
+}
+
+// Returns a list without any server.
+fn NewHosts() Hosts {
+    Hosts { all = vec.New<host>() }
+}
+
+// Returns the name that the files have for a server.
+fn hostName(name String, port u64) String {
+    const small = smallLetters(name)
+    if port == 22 return small
+    "[" + small + "]:" + format.U64(port)
+}
+
+fn smallLetters(value String) String {
+    var data = octets.FromText(value)
+    var at usize = 0
+    while at < data.Len() {
+        const code = data.At(at)
+        if code >= 65 && code <= 90 {
+            data.Set(at, code + 32)
+        }
+        at += 1
+    }
+    textOf(data)
+}
+
+// Reads what a file of known hosts has. Lines that make no sense are skipped,
+// and so are those for authorities, as there are no certificates here.
+fn ParseHosts(source String) Hosts {
+    var out = NewHosts()
+    var lines = linesOf(source)
+    while true {
+        const line = lines.next() else {
+            break
+        }
+        match hostIn(line) {
+            Some(found): out.all.Push($found)
+            None: {}
+        }
+    }
+    out
+}
+
+fn hostIn(line String) Option<host> {
+    var words = split(line)
+    var names = words.next()
+    var isRevoked = false
+    if text.StartsWith(names, "@") {
+        if names != "@revoked" return .None
+        isRevoked = true
+        names = words.next()
+    }
+    const kind = words.next()
+    const code = words.next()
+    const key = decoded(kind, code) else {
+        return .None
+    }
+    .Some(host { names = names isRevoked = isRevoked key = key })
+}
+
+// Writes the line for a server, without an end. A hidden one does not tell the
+// name to those who read the file, only to those who know it already.
+fn HostLine(
+    name String,
+    port u64,
+    key pubkey.PublicKey,
+    isHidden bool
+) Result<String, Error> {
+    const line = WritePublic(key, "") else reason {
+        return .Err(reason)
+    }
+    const shown = hostName(name, port)
+    if !isHidden return .Ok(shown + " " + line)
+    const salt = random(20)
+    const digest = kdf.Hmac(.SHA1, salt, octets.FromText(shown))
+    const front = "|1|" + basex.Encode(salt, .Base64) + "|"
+    .Ok(front + basex.Encode(digest, .Base64) + " " + line)
+}
+
+// Tells whether a name is among those of a line.
+fn matches(names String, wanted String) bool {
+    if text.StartsWith(names, "|1|") return matchesHidden(names, wanted)
+    const value = octets.FromText(wanted)
+    var isFound = false
+    var rest = octets.FromText(smallLetters(names))
+    while !rest.IsEmpty() {
+        var end = rest.Len()
+        match rest.Find(44, 0) {
+            Some(place): {
+                end = place
+            }
+            None: {}
+        }
+        const isAgainst = rest.At(0) == 33
+        const start usize = 1 if isAgainst else 0
+        if fits(rest.Part(start, end), value) {
+            // One that is against it counts more than any other.
+            if isAgainst return false
+            isFound = true
+        }
+        if end == rest.Len() {
+            break
+        }
+        rest = rest.Part(end + 1, rest.Len())
+    }
+    isFound
+}
+
+fn matchesHidden(names String, wanted String) bool {
+    const all = octets.FromText(names)
+    const middle = all.Find(124, 3) else {
+        return false
+    }
+    const first = textOf(all.Part(3, middle))
+    const second = textOf(all.Part(middle + 1, all.Len()))
+    const salt = basex.Decode(first, .Base64) else {
+        return false
+    }
+    const digest = basex.Decode(second, .Base64) else {
+        return false
+    }
+    kdf.Hmac(.SHA1, salt, octets.FromText(wanted)).Equal(digest)
+}
+
+// Tells whether a name fits a pattern, where `*` stands for any signs and `?`
+// for one.
+fn fits(pattern octets.Octets, value octets.Octets) bool {
+    var at usize = 0
+    var place usize = 0
+    // Where to go on when a star has to take one more sign.
+    var star = pattern.Len()
+    var taken usize = 0
+    while place < value.Len() {
+        const code = codeAt(pattern, at)
+        if code == 42 {
+            star = at
+            taken = place
+            at += 1
+            continue
+        }
+        if code == 63 || code == value.At(place) {
+            at += 1
+            place += 1
+            continue
+        }
+        if star == pattern.Len() return false
+        at = star + 1
+        taken += 1
+        place = taken
+    }
+    while codeAt(pattern, at) == 42 {
+        at += 1
+    }
+    at == pattern.Len()
+}
+
+fn codeAt(data octets.Octets, at usize) u64 {
+    if at >= data.Len() return 256
+    data.At(at)
+}

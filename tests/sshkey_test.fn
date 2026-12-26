@@ -1,0 +1,300 @@
+package sshkey
+
+import octets
+import pubkey
+import std.fs
+import std.text
+
+fn file(name String) String {
+    const found = fs.ReadTextSync("testdata/" + name, 100000) else {
+        panic("no file " + text.Copy(name))
+    }
+    found
+}
+
+fn eachKind(visit fn(String) void) void {
+    const names = ["ed25519", "p256", "p384", "p521", "rsa"]
+    for name in names {
+        visit(name)
+    }
+}
+
+fn private(name String, secret String) Private {
+    const read = ParsePrivate(file(name), secret) else reason {
+        panic(name + ": " + Reason(reason))
+    }
+    read
+}
+
+fn keyOf(name String, secret String) pubkey.PrivateKey {
+    private(name, secret).Key.Copy()
+}
+
+fn faultOf(source String, secret String) String {
+    const read = ParsePrivate(source, secret) else reason {
+        return Reason(reason)
+    }
+    discard read
+    ""
+}
+
+test "public keys are read and written as OpenSSH does" {
+    const prints = file("fingerprints")
+    eachKind(fn(name String) void capture(prints) {
+        const line = file(name + ".pub")
+        const public = ParsePublic(line) else reason {
+            panic(Reason(reason))
+        }
+        expect(public.Comment == name + " of the tests")
+        const written = WritePublic(public.Key, public.Comment) else {
+            panic("cannot write")
+        }
+        expect(written + "\n" == line)
+        const print = Fingerprint(public.Key) else {
+            panic("no fingerprint")
+        }
+        expect(text.Contains(prints, print + " " + name + " of"))
+    })
+}
+
+test "private keys are read, with a password or without" {
+    eachKind(fn(name String) void {
+        const open = private(name, "")
+        const public = ParsePublic(file(name + ".pub")) else {
+            panic("no key")
+        }
+        expect(open.Key.Public().Equal(public.Key))
+        expect(open.Comment == name + " of the tests")
+        const locked = private(name + ".locked", "open sesame")
+        expect(locked.Key.Public().Equal(public.Key))
+    })
+    const words = Reason(.Locked)
+    expect(faultOf(file("ed25519.locked"), "") == words)
+    expect(faultOf(file("ed25519.locked"), "sesame") == Reason(.Password))
+}
+
+test "other locks open too" {
+    const names = ["aes128-ctr", "aes256-cbc", "aes256-gcm"]
+    for name in names {
+        const read = private(name, "open sesame")
+        expect(text.StartsWith(read.Comment, name))
+        expect(faultOf(file(name), "wrong") == Reason(.Password))
+    }
+    const old = private("pem", "")
+    const public = ParsePublic(file("pem.pub")) else {
+        panic("no key")
+    }
+    expect(old.Key.Public().Equal(public.Key))
+}
+
+test "written private keys come back" {
+    eachKind(fn(name String) void {
+        const key = private(name, "")
+        const plain = WritePrivate(key.Key, "ada", "") else {
+            panic("cannot write")
+        }
+        const read = ParsePrivate(plain, "") else reason {
+            panic(Reason(reason))
+        }
+        expect(read.Comment == "ada")
+        expect(read.Key.DER().Equal(key.Key.DER()))
+    })
+    const key = private("p521", "")
+    const locked = WritePrivate(key.Key, "ada", "secret") else {
+        panic("cannot write")
+    }
+    expect(faultOf(locked, "") == Reason(.Locked))
+    expect(faultOf(locked, "Secret") == Reason(.Password))
+    const read = ParsePrivate(locked, "secret") else reason {
+        panic(Reason(reason))
+    }
+    expect(read.Key.DER().Equal(key.Key.DER()))
+}
+
+test "damaged private keys are refused" {
+    const whole = file("p256")
+    const size = text.ByteLen(whole)
+    var end u64 = 40
+    while end < size - 40 {
+        const part = text.Slice(whole, 0, end) else {
+            panic("no part")
+        }
+        const cut = part + "\n-----END OPENSSH PRIVATE KEY-----\n"
+        expect(faultOf(cut, "") != "")
+        end += 7
+    }
+    expect(faultOf("", "") != "")
+}
+
+test "signatures fit only their data and key" {
+    const data = octets.FromText("some data")
+    eachKind(fn(name String) void capture(data) {
+        const key = keyOf(name, "")
+        const other = keyOf("aes128-ctr", "open sesame")
+        Algorithms(key.Public()).Each(fn(
+                at usize,
+                method String
+            ) void capture(data, key, other) {
+                const signature = Sign(key, method, data) else reason {
+                    panic(Reason(reason))
+                }
+                expect(Verify(key.Public(), data, signature))
+                expect(!Verify(other.Public(), data, signature))
+                expect(!Verify(key.Public(), octets.FromText("x"), signature))
+                var bent = signature.Copy()
+                const last = bent.Len() - 1
+                bent.Set(last, bent.At(last) ^ 1)
+                expect(!Verify(key.Public(), data, bent))
+            })
+        match Sign(key, "ssh-dss", data) {
+            Ok(made): expect(false)
+            Err(reason): {}
+        }
+    })
+}
+
+test "signatures of files are those of ssh-keygen" {
+    const data = octets.FromText(file("data"))
+    eachKind(fn(name String) void capture(data) {
+        const signature = file(name + ".sig")
+        const signer = VerifyFile(signature, "file", data) else reason {
+            panic(Reason(reason))
+        }
+        const key = keyOf(name, "")
+        expect(signer.Equal(key.Public()))
+        const mine = SignFile(key, "git", data) else reason {
+            panic(Reason(reason))
+        }
+        const found = VerifyFile(mine, "git", data) else reason {
+            panic(Reason(reason))
+        }
+        expect(found.Equal(key.Public()))
+        const wrong = VerifyFile(mine, "file", data) else reason {
+            expect(Reason(reason) == "the signature is for git")
+            return
+        }
+        discard wrong
+        expect(false)
+    })
+}
+
+fn publicOf(name String) pubkey.PublicKey {
+    const public = ParsePublic(file(name + ".pub")) else {
+        panic("no key")
+    }
+    public.Key.Copy()
+}
+
+test "servers are known by their keys" {
+    const hosts = ParseHosts(file("known_hosts"))
+    const mine = publicOf("ed25519")
+    const other = publicOf("p256")
+    expect(hosts.Len() == 5)
+    expect(hosts.Check("ed25519.example", 22, mine) == .Known)
+    expect(hosts.Check("ED25519.Example", 22, mine) == .Known)
+    expect(hosts.Check("ed25519.example", 22, other) == .Changed)
+    expect(hosts.Check("ed25519.example", 23, mine) == .Unknown)
+    expect(hosts.Check("10.0.0.7", 22, other) == .Known)
+    expect(hosts.Check("10.0.1.7", 22, other) == .Unknown)
+    expect(hosts.Kinds("10.0.0.7", 22).Len() == 5)
+    const hidden = ParseHosts(file("hidden"))
+    expect(hidden.Len() == 5)
+    expect(hidden.Check("ed25519.example", 2222, mine) == .Known)
+    expect(hidden.Check("ed25519.example", 2222, other) == .Changed)
+    expect(hidden.Check("ed25519.example", 22, mine) == .Unknown)
+}
+
+test "lists of servers may have marks and exceptions" {
+    const line = WritePublic(publicOf("ed25519"), "") else {
+        panic("cannot write")
+    }
+    const bad = WritePublic(publicOf("rsa"), "") else {
+        panic("cannot write")
+    }
+    const source = "# a remark\n\n*.example,!no.example " + line + "\r\n" +
+        "@revoked * " + bad + "\n@cert-authority * " + line + "\nnonsense\n"
+    const hosts = ParseHosts(source)
+    const key = publicOf("ed25519")
+    expect(hosts.Len() == 2)
+    expect(hosts.Check("a.example", 22, key) == .Known)
+    expect(hosts.Check("no.example", 22, key) == .Unknown)
+    expect(hosts.Check("a.example", 22, publicOf("rsa")) == .Revoked)
+    var more = NewHosts()
+    more.Add("New.Example", 2200, publicOf("p256"))
+    expect(more.Check("new.example", 2200, publicOf("p256")) == .Known)
+    const written = HostLine("a.example", 22, key, true) else {
+        panic("cannot write")
+    }
+    expect(!text.Contains(written, "example"))
+    expect(ParseHosts(written).Check("a.example", 22, key) == .Known)
+    expect(ParseHosts(written).Check("b.example", 22, key) == .Unknown)
+}
+
+fn isFit(pattern String, value String) bool {
+    fits(octets.FromText(pattern), octets.FromText(value))
+}
+
+test "patterns stand for names" {
+    expect(isFit("*", "") && isFit("a*c", "abbc") && isFit("a*b*c", "abxbc"))
+    expect(isFit("?b?", "abc") && isFit("**a", "xa") && isFit("", ""))
+    expect(!isFit("a*c", "abcd") && !isFit("?", "") && !isFit("a", "ab"))
+}
+
+test "keys that may log in have options" {
+    const line = WritePublic(publicOf("p384"), "ada of home") else {
+        panic("cannot write")
+    }
+    const options = "no-pty,command=\"echo \\\"a, b\\\"\",From=\"*.x\" "
+    const source = line + "\n" + options + line + "\nbroken\n"
+    const all = ParseAllowed(source)
+    expect(all.Len() == 2)
+    all.Each(fn(at usize, one Allowed) void {
+        expect(one.Key.Equal(publicOf("p384")))
+        expect(one.Comment == "ada of home")
+        if at == 0 {
+            expect(one.Options == "" && !one.Has("no-pty"))
+            return
+        }
+        expect(one.Has("no-pty") && !one.Has("no"))
+        expect(one.Option("no-pty").IsNone())
+        expect(valueOf(one, "command") == "echo \"a, b\"")
+        expect(valueOf(one, "from") == "*.x")
+    })
+}
+
+fn valueOf(from Allowed, name String) String {
+    const found = from.Option(name) else {
+        return "nothing"
+    }
+    found
+}
+
+test "values keep their form" {
+    var out = NewWriter()
+    out.Byte(7)
+    out.Bool(true)
+    out.Number(4294967295)
+    out.Long(18446744073709551615)
+    out.Text("hi")
+    const low = octets.FromHex("00007f") else {
+        panic("hex")
+    }
+    out.Integer(low)
+    const high = octets.FromHex("0080") else {
+        panic("hex")
+    }
+    out.Integer(high)
+    out.Integer(octets.New())
+    const wanted = "0701ffffffffffffffffffffffff000000026869000000017f" +
+        "00000002008000000000"
+    expect(out.Data.Hex() == wanted)
+    var from = NewReader(out.Data.Copy())
+    expect(from.Byte().IsSome() && from.Bool().IsSome())
+    expect(from.Number().IsSome() && from.Long().IsSome())
+    expect(from.Text().IsSome() && from.Integer().IsSome())
+    const last = from.Integer() else {
+        panic("no number")
+    }
+    expect(last.Hex() == "80" && from.Integer().IsSome())
+    expect(from.Left() == 0 && from.Integer().IsNone())
+}
